@@ -17,7 +17,7 @@ doctest = false
 
 [features]
 default = ["wayland", "x11"]
-test-support = ["gpui/test-support"]
+test-support = ["gpui/test-support", "gpui_renderer_wgpu?/test-support", "dep:image"]
 wayland = [
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
@@ -61,6 +61,7 @@ gpui.workspace = true
 gpui_util.workspace = true
 gpui_renderer_wgpu = { workspace = true, optional = true, features = ["font-kit"] }
 http_client.workspace = true
+image = { workspace = true, optional = true }
 libc.workspace = true
 log.workspace = true
 parking_lot.workspace = true
