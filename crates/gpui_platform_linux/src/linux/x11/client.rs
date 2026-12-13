@@ -199,6 +199,7 @@ pub(crate) struct X11ClientState {
 
     pub(crate) gpu_context: GpuContext,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
+    pub(crate) gpu_requirements: Option<gpui_renderer_wgpu::WgpuDeviceRequirements>,
 
     pub(crate) scale_factor: f32,
 
@@ -521,6 +522,7 @@ impl X11Connection {
                 pinch_scale: 1.0,
                 gpu_context: Rc::new(RefCell::new(None)),
                 compositor_gpu,
+                gpu_requirements: None,
                 scale_factor,
 
                 xkb_context,
@@ -1675,6 +1677,16 @@ impl X11Client {
         .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
     }
 
+    pub(crate) fn set_gpu_requirements(&self, requirements: Box<dyn std::any::Any>) {
+        if let Ok(reqs) = requirements.downcast::<gpui_renderer_wgpu::WgpuDeviceRequirements>() {
+            self.0.borrow_mut().gpu_requirements = Some(*reqs);
+        } else {
+            log::warn!(
+                "set_gpu_requirements: unexpected type, expected WgpuDeviceRequirements"
+            );
+        }
+    }
+
     pub(crate) fn open_window(
         &self,
         handle: AnyWindowHandle,
@@ -1697,6 +1709,7 @@ impl X11Client {
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
+        let gpu_requirements = state.gpu_requirements.clone();
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database
@@ -1708,6 +1721,7 @@ impl X11Client {
             state.common.borrow().foreground_executor.clone(),
             state.gpu_context.clone(),
             compositor_gpu,
+            gpu_requirements,
             params,
             &xcb_connection,
             client_side_decorations_supported,

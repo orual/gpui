@@ -398,6 +398,12 @@ pub trait Platform: 'static {
         None
     }
 
+    /// Register additional GPU device requirements (features, limits) before
+    /// the first window is opened. The concrete type inside the `Box` must be
+    /// `gpui_renderer_wgpu::WgpuDeviceRequirements`.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn set_gpu_requirements(&self, _requirements: Box<dyn std::any::Any>) {}
+
     fn open_window(
         &self,
         handle: AnyWindowHandle,
@@ -1411,6 +1417,27 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+
+    /// Returns the GPU context for this window's renderer.
+    /// The returned `Box` contains `(Arc<wgpu::Device>, Arc<wgpu::Queue>)`.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn gpu_context(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    /// Returns typed backend-specific GPU context information for custom
+    /// controls (`gpui_renderer_wgpu::WgpuContextHandle`).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn gpu_context_info(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    /// Whether this window's GPU device has been lost (the platform renderer
+    /// recovers it on a subsequent draw). `None` when the backend cannot know.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn gpu_device_lost(&self) -> Option<bool> {
+        None
+    }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 

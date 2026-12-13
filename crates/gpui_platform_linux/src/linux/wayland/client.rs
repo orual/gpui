@@ -363,6 +363,7 @@ pub(crate) struct WaylandClientState {
     globals: Globals,
     pub(super) gpu_context: GpuContext,
     pub(super) compositor_gpu: Option<CompositorGpuHint>,
+    pub(super) gpu_requirements: Option<gpui_renderer_wgpu::WgpuDeviceRequirements>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
@@ -1069,6 +1070,7 @@ impl WaylandConnection {
             globals,
             gpu_context,
             compositor_gpu,
+            gpu_requirements: None,
             wl_seat: seat,
             wl_pointer: None,
             wl_keyboard: None,
@@ -1287,6 +1289,16 @@ impl WaylandConnection {
         None
     }
 
+    pub(crate) fn set_gpu_requirements(&self, requirements: Box<dyn std::any::Any>) {
+        if let Ok(reqs) = requirements.downcast::<gpui_renderer_wgpu::WgpuDeviceRequirements>() {
+            self.0.borrow_mut().gpu_requirements = Some(*reqs);
+        } else {
+            log::warn!(
+                "set_gpu_requirements: unexpected type, expected WgpuDeviceRequirements"
+            );
+        }
+    }
+
     pub(crate) fn open_window(
         &self,
         handle: AnyWindowHandle,
@@ -1330,12 +1342,14 @@ impl WaylandConnection {
 
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
+        let gpu_requirements = state.gpu_requirements.clone();
 
         let (window, surface_id) = WaylandWindow::new(
             handle,
             state.globals.clone(),
             state.gpu_context.clone(),
             compositor_gpu,
+            gpu_requirements,
             WaylandClientStatePtr(Rc::downgrade(&self.0)),
             params,
             appearance,

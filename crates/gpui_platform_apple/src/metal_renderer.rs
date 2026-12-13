@@ -1852,6 +1852,8 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
+            corner_radii: gpui::Corners::default(),
+            opacity: 1.0,
             image_buffer: image_buffer.clone(),
         });
         drop(image_buffer);

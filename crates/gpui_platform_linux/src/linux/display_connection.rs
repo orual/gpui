@@ -154,6 +154,10 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.window_stack(), headless => None)
     }
 
+    pub(crate) fn set_gpu_requirements(&self, requirements: Box<dyn std::any::Any>) {
+        dispatch!(self, connection => connection.set_gpu_requirements(requirements), headless => drop(requirements))
+    }
+
     pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
         dispatch!(self, connection => connection.set_cursor_style(style), headless => ())
     }

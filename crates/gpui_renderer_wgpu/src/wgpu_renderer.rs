@@ -1,9 +1,13 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::{
+    CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuContextHandle,
+    WgpuDeviceRequirements,
+};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, Corners, DevicePixels, GpuSpecs, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -95,9 +99,32 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct PodCorners {
+    top_left: f32,
+    top_right: f32,
+    bottom_right: f32,
+    bottom_left: f32,
+}
+
+impl From<Corners<ScaledPixels>> for PodCorners {
+    fn from(corners: Corners<ScaledPixels>) -> Self {
+        Self {
+            top_left: corners.top_left.0,
+            top_right: corners.top_right.0,
+            bottom_right: corners.bottom_right.0,
+            bottom_left: corners.bottom_left.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodBounds,
+    corner_radii: PodCorners,
+    opacity: f32,
+    _pad: [f32; 3],
 }
 
 #[repr(C)]
@@ -131,7 +158,6 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
-    #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
@@ -200,6 +226,7 @@ struct WgpuResources {
     pipelines: WgpuPipelines,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
+    surface_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
@@ -254,6 +281,9 @@ pub struct WgpuRenderer {
     /// Compositor GPU hint for adapter selection (unused on WASM).
     #[allow(dead_code)]
     compositor_gpu: Option<CompositorGpuHint>,
+    /// Application-requested extra wgpu features/limits, stored for device recovery.
+    #[allow(dead_code)]
+    extra_requirements: Option<WgpuDeviceRequirements>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
     atlas: Arc<WgpuAtlas>,
@@ -361,6 +391,7 @@ impl WgpuRenderer {
         window: &W,
         config: WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
+        extra_requirements: Option<WgpuDeviceRequirements>,
     ) -> anyhow::Result<Self>
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
@@ -388,6 +419,7 @@ impl WgpuRenderer {
                     &config,
                     compositor_gpu,
                     false,
+                    extra_requirements.as_ref(),
                 )?;
                 (surface, Some(context))
             }
@@ -413,6 +445,7 @@ impl WgpuRenderer {
             config,
             surface_configured,
             compositor_gpu,
+            extra_requirements,
             atlas,
         )
     }
@@ -438,7 +471,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
         let atlas = Arc::new(WgpuAtlas::from_context(context));
-        Self::new_internal(None, context, surface, config, false, None, atlas)
+        Self::new_internal(None, context, surface, config, false, None, None, atlas)
     }
 
     /// Returns the surface configuration for `config`, along with the transparent and
@@ -543,6 +576,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
+        extra_requirements: Option<WgpuDeviceRequirements>,
         atlas: Arc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
@@ -561,6 +595,7 @@ impl WgpuRenderer {
         Ok(Self {
             context: gpu_context,
             compositor_gpu,
+            extra_requirements,
             state: RendererState::Ready { surface, core },
             surface_config,
             atlas,
@@ -710,16 +745,6 @@ impl WgpuRendererCore {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -1134,6 +1159,33 @@ impl WgpuRenderer {
         })
     }
 
+    pub fn gpu_context(&self) -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        let core = self.core()?;
+        Some((
+            Arc::clone(&core.resources.device),
+            Arc::clone(&core.resources.queue),
+        ))
+    }
+
+    pub fn gpu_context_info(&self) -> Option<WgpuContextHandle> {
+        let format = SurfaceFormats::of(&self.surface_config).view;
+        if let Some(context) = self
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.borrow().as_ref().map(|ctx| ctx.handle(format)))
+        {
+            return Some(context);
+        }
+        let core = self.core()?;
+        Some(WgpuContextHandle::from_resources(
+            Arc::clone(&core.resources.device),
+            Arc::clone(&core.resources.queue),
+            format,
+            core.adapter_info.clone(),
+            Arc::clone(&self.device_errors),
+        ))
+    }
+
     pub fn max_texture_size(&self) -> u32 {
         self.max_texture_size
     }
@@ -1256,6 +1308,12 @@ impl WgpuRendererCore {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let surface_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("surface_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
         let globals_size = std::mem::size_of::<GlobalParams>() as u64;
         let gamma_size = std::mem::size_of::<GammaParams>() as u64;
@@ -1336,6 +1394,7 @@ impl WgpuRendererCore {
                 pipelines,
                 bind_group_layouts,
                 atlas_sampler,
+                surface_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
                 globals_buffer,
                 globals_bind_group,
@@ -1606,9 +1665,9 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        self.draw_surfaces(&scene.surfaces[range], &mut pass);
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1623,6 +1682,64 @@ impl WgpuRendererCore {
             .submit(std::iter::once(encoder.finish()));
         Ok(())
     }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn draw_surfaces(&self, surfaces: &[PaintSurface], pass: &mut wgpu::RenderPass<'_>) {
+        let resources = self.resources();
+        for surface in surfaces {
+            let Some(wgpu_texture) = surface.texture.downcast_ref::<wgpu::Texture>() else {
+                continue;
+            };
+
+            let texture_view = wgpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let params = SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+                corner_radii: surface.corner_radii.into(),
+                opacity: surface.opacity,
+                _pad: [0.0; 3],
+            };
+
+            let uniform_buffer = resources.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("surface_uniform_buffer"),
+                size: std::mem::size_of::<SurfaceParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            resources
+                .queue
+                .write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&params));
+
+            let bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("surface_bind_group"),
+                    layout: &resources.bind_group_layouts.surfaces,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&texture_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&resources.surface_sampler),
+                        },
+                    ],
+                });
+
+            pass.set_pipeline(&resources.pipelines.surfaces);
+            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+            pass.set_bind_group(1, &bind_group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    fn draw_surfaces(&self, _surfaces: &[PaintSurface], _pass: &mut wgpu::RenderPass<'_>) {}
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
         let width = size.width.0 as u32;
@@ -2282,6 +2399,7 @@ impl WgpuRenderer {
                 &config,
                 self.compositor_gpu,
                 true,
+                self.extra_requirements.as_ref(),
             )?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface
@@ -2299,6 +2417,7 @@ impl WgpuRenderer {
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
+        let extra_requirements = self.extra_requirements.clone();
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -2306,6 +2425,7 @@ impl WgpuRenderer {
             config,
             needs_new_context,
             self.compositor_gpu,
+            extra_requirements,
             self.atlas.clone(),
         )?;
         self.set_subpixel_layout(is_bgr);

@@ -128,15 +128,258 @@ pub struct CompositorGpuHint {
     pub device_id: u32,
 }
 
+/// Extra wgpu features and limits that an application can request on top of
+/// gpui's baseline. Pass an instance to the platform via
+/// [`gpui::App::set_gpu_requirements`] *before* opening any windows.
+#[derive(Clone, Debug, Default)]
+pub struct WgpuDeviceRequirements {
+    /// Additional [`wgpu::Features`] to enable. These are OR-ed with gpui's
+    /// own required features.
+    pub features: wgpu::Features,
+    /// Additional [`wgpu::Limits`] to request. Merged via
+    /// `or_better_values_from`.
+    pub limits: wgpu::Limits,
+}
+
+/// A typed view of the GPU resources shared with GPUI.
+///
+/// The device and queue are owned by GPUI and remain valid until
+/// [`Self::device_lost`] returns `true`. A control should drop its GPU
+/// resources and reacquire this handle after recovery.
+#[derive(Clone)]
+pub struct WgpuContextHandle {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    texture_format: wgpu::TextureFormat,
+    adapter_info: wgpu::AdapterInfo,
+    backend: WgpuBackend,
+    features: wgpu::Features,
+    limits: wgpu::Limits,
+    errors: Arc<DeviceErrorState>,
+}
+
+impl WgpuContextHandle {
+    pub(crate) fn from_resources(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        texture_format: wgpu::TextureFormat,
+        adapter_info: wgpu::AdapterInfo,
+        errors: Arc<DeviceErrorState>,
+    ) -> Self {
+        let features = device.features();
+        let limits = device.limits();
+        let backend = WgpuBackend::Native(adapter_info.backend);
+        Self {
+            device,
+            queue,
+            texture_format,
+            adapter_info,
+            backend,
+            features,
+            limits,
+            errors,
+        }
+    }
+
+    /// Returns the shared device.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Returns a cloned `Arc` to the shared device (useful for sharing with Bevy/external renderers).
+    pub fn device_arc(&self) -> Arc<wgpu::Device> {
+        Arc::clone(&self.device)
+    }
+
+    /// Returns the shared queue.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Returns a cloned `Arc` to the shared queue.
+    pub fn queue_arc(&self) -> Arc<wgpu::Queue> {
+        Arc::clone(&self.queue)
+    }
+
+    /// Returns whether two handles refer to the same device instance.
+    pub fn is_same_device(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.device, &other.device)
+    }
+
+    /// Returns the texture format used by GPUI's window surface.
+    pub fn texture_format(&self) -> wgpu::TextureFormat {
+        self.texture_format
+    }
+
+    /// Returns information about the selected adapter.
+    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.adapter_info
+    }
+
+    /// Returns the backend selected for this window.
+    pub fn backend(&self) -> WgpuBackend {
+        self.backend
+    }
+
+    /// Returns the features enabled on the shared device.
+    pub fn features(&self) -> wgpu::Features {
+        self.features
+    }
+
+    /// Returns the limits used when creating the shared device.
+    pub fn limits(&self) -> &wgpu::Limits {
+        &self.limits
+    }
+
+    /// Returns whether the device has been lost and custom resources must be
+    /// recreated after GPUI recovers.
+    pub fn device_lost(&self) -> bool {
+        self.errors.device_lost()
+    }
+
+    /// Returns the typed wgpu context associated with a GPUI window.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn from_window(window: &gpui::Window) -> Option<Self> {
+        window
+            .gpu_context_info()?
+            .downcast::<Self>()
+            .ok()
+            .map(|context| *context)
+    }
+}
+
+/// A reusable offscreen render target suitable for [`gpui::Window::paint_surface`].
+pub struct WgpuRenderTarget {
+    texture: Arc<wgpu::Texture>,
+    view: wgpu::TextureView,
+    size: gpui::Size<gpui::DevicePixels>,
+    format: wgpu::TextureFormat,
+}
+
+impl WgpuRenderTarget {
+    /// Creates a render target using GPUI's surface format.
+    pub fn new(context: &WgpuContextHandle, size: gpui::Size<gpui::DevicePixels>) -> Self {
+        Self::with_format(context, size, context.texture_format())
+    }
+
+    /// Creates a render target with an explicit texture format.
+    pub fn with_format(
+        context: &WgpuContextHandle,
+        size: gpui::Size<gpui::DevicePixels>,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let size = normalize_target_size(size);
+        let texture = create_render_target_texture(context.device(), size, format);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            texture: Arc::new(texture),
+            view,
+            size,
+            format,
+        }
+    }
+
+    /// Resizes the target, preserving its texture format.
+    pub fn resize(&mut self, context: &WgpuContextHandle, size: gpui::Size<gpui::DevicePixels>) {
+        let size = normalize_target_size(size);
+        if self.size == size {
+            return;
+        }
+        let texture = create_render_target_texture(context.device(), size, self.format);
+        self.view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.texture = Arc::new(texture);
+        self.size = size;
+    }
+
+    /// Returns the target texture for use as a GPUI surface.
+    pub fn texture(&self) -> Arc<wgpu::Texture> {
+        Arc::clone(&self.texture)
+    }
+
+    /// Creates a GPUI element that composites this target at its layout bounds.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn surface(&self) -> gpui::Surface {
+        gpui::surface(gpui::SurfaceSource::Texture {
+            texture: self.texture(),
+            size: self.size,
+        })
+    }
+
+    /// Returns the target texture view for rendering.
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// Returns the target dimensions in device pixels.
+    pub fn size(&self) -> gpui::Size<gpui::DevicePixels> {
+        self.size
+    }
+
+    /// Returns the target texture format.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+}
+
+fn normalize_target_size(size: gpui::Size<gpui::DevicePixels>) -> gpui::Size<gpui::DevicePixels> {
+    gpui::size(
+        gpui::DevicePixels(size.width.0.max(1)),
+        gpui::DevicePixels(size.height.0.max(1)),
+    )
+}
+
+fn create_render_target_texture(
+    device: &wgpu::Device,
+    size: gpui::Size<gpui::DevicePixels>,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gpui-custom-render-target"),
+        size: wgpu::Extent3d {
+            width: size.width.0 as u32,
+            height: size.height.0 as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
 impl WgpuContext {
+    pub(crate) fn handle(&self, texture_format: wgpu::TextureFormat) -> WgpuContextHandle {
+        WgpuContextHandle {
+            device: Arc::clone(&self.device),
+            queue: Arc::clone(&self.queue),
+            texture_format,
+            adapter_info: self.adapter.get_info(),
+            backend: self.backend,
+            features: self.device.features(),
+            limits: self.device.limits(),
+            errors: Arc::clone(&self.errors),
+        }
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub fn new(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
+        extra_requirements: Option<&WgpuDeviceRequirements>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, false)
+        Self::new_with_options(
+            instance,
+            surface,
+            config,
+            compositor_gpu,
+            false,
+            extra_requirements,
+        )
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -145,8 +388,16 @@ impl WgpuContext {
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
+        extra_requirements: Option<&WgpuDeviceRequirements>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, true)
+        Self::new_with_options(
+            instance,
+            surface,
+            config,
+            compositor_gpu,
+            true,
+            extra_requirements,
+        )
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -156,6 +407,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
+        extra_requirements: Option<&WgpuDeviceRequirements>,
     ) -> anyhow::Result<Self> {
         let device_id_filter = Self::device_id_filter();
 
@@ -169,6 +421,7 @@ impl WgpuContext {
                 config,
                 compositor_gpu.as_ref(),
                 reject_software,
+                extra_requirements,
             ))?;
 
         Ok(Self::from_native_adapter_and_device(
@@ -219,7 +472,7 @@ impl WgpuContext {
                         continue;
                     };
 
-                    match Self::create_device(&adapter).await {
+                    match Self::create_device(&adapter, None).await {
                         Ok((device, queue, dual_source_blending, color_texture_format)) => {
                             #[cfg(feature = "bench-support")]
                             if adapter_info.device_type == wgpu::DeviceType::Cpu {
@@ -403,7 +656,7 @@ impl WgpuContext {
         };
 
         let (device, queue, dual_source_blending, color_texture_format) =
-            Self::create_device(&adapter).await?;
+            Self::create_device(&adapter, None).await?;
         let errors = DeviceErrorState::install(&device);
         log::info!(
             "Browser graphics initialized: requested={preference:?}, selected={backend:?}, \
@@ -427,6 +680,7 @@ impl WgpuContext {
 
     async fn create_device(
         adapter: &wgpu::Adapter,
+        extra_requirements: Option<&WgpuDeviceRequirements>,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
         let dual_source_blending = adapter
             .features()
@@ -454,9 +708,14 @@ impl WgpuContext {
         } else {
             wgpu::Limits::downlevel_defaults()
         };
-        let required_limits = base_limits
+        let mut required_limits = base_limits
             .using_resolution(adapter.limits())
             .using_alignment(adapter.limits());
+
+        if let Some(reqs) = extra_requirements {
+            required_features |= reqs.features;
+            required_limits = required_limits.or_better_values_from(&reqs.limits);
+        }
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -522,6 +781,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
+        extra_requirements: Option<&WgpuDeviceRequirements>,
     ) -> anyhow::Result<(wgpu::Surface<'static>, Self)>
     where
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
@@ -532,8 +792,13 @@ impl WgpuContext {
                 wgpu::Backends::VULKAN,
             );
             let attempt = create_surface(&vulkan).and_then(|surface| {
-                let context =
-                    Self::new_rejecting_software(vulkan.clone(), &surface, config, compositor_gpu)?;
+                let context = Self::new_rejecting_software(
+                    vulkan.clone(),
+                    &surface,
+                    config,
+                    compositor_gpu,
+                    extra_requirements,
+                )?;
                 Ok((surface, context))
             });
             match attempt {
@@ -558,9 +823,21 @@ impl WgpuContext {
         let instance = Self::instance(Some(Box::new(window.clone())));
         let surface = create_surface(&instance)?;
         let context = if reject_software {
-            Self::new_rejecting_software(instance, &surface, config, compositor_gpu)?
+            Self::new_rejecting_software(
+                instance,
+                &surface,
+                config,
+                compositor_gpu,
+                extra_requirements,
+            )?
         } else {
-            Self::new(instance, &surface, config, compositor_gpu)?
+            Self::new(
+                instance,
+                &surface,
+                config,
+                compositor_gpu,
+                extra_requirements,
+            )?
         };
         Ok((surface, context))
     }
@@ -593,6 +870,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<&CompositorGpuHint>,
         reject_software: bool,
+        extra_requirements: Option<&WgpuDeviceRequirements>,
     ) -> anyhow::Result<(
         wgpu::Adapter,
         wgpu::Device,
@@ -641,7 +919,8 @@ impl WgpuContext {
 
             log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
 
-            match Self::try_adapter_with_surface(&adapter, surface, config).await {
+            match Self::try_adapter_with_surface(&adapter, surface, config, extra_requirements).await
+            {
                 Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
                     log::info!(
                         "Selected GPU (passed configuration test): {} ({:?})",
@@ -730,6 +1009,7 @@ impl WgpuContext {
         adapter: &wgpu::Adapter,
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
+        extra_requirements: Option<&WgpuDeviceRequirements>,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
         let caps = surface.get_capabilities(adapter);
         if caps.formats.is_empty() {
@@ -740,7 +1020,7 @@ impl WgpuContext {
         }
 
         let (device, queue, dual_source_blending, color_atlas_texture_format) =
-            Self::create_device(adapter).await?;
+            Self::create_device(adapter, extra_requirements).await?;
         // Test with the configuration the renderer will use, so that it doesn't need to
         // configure the surface a second time.
         let (surface_config, _, _) =

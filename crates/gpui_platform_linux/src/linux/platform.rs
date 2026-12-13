@@ -778,6 +778,10 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().window_stack()
     }
 
+    fn set_gpu_requirements(&self, requirements: Box<dyn std::any::Any>) {
+        self.connection.borrow().set_gpu_requirements(requirements);
+    }
+
     fn open_window(
         &self,
         handle: AnyWindowHandle,
